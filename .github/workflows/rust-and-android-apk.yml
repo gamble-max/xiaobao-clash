@@ -1,0 +1,140 @@
+name: XiaobaoClash CI (Rust Core + Android APK + Windows Parity)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  rust-core-tests:
+    name: Rust + C lwIP Workspace Tests (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Check Rust formatting
+        working-directory: core
+        run: cargo fmt --all -- --check
+      - name: Run cargo test
+        working-directory: core
+        run: cargo test --workspace
+      - name: Run cargo clippy
+        working-directory: core
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  windows-check:
+    name: Windows M5 Parity Check (cargo check)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Run cargo check on Windows
+        working-directory: core
+        run: cargo check --workspace
+
+  flutter-tests:
+    name: Flutter Analyze & Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Flutter pub get, analyze, and test
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+
+  android-apk:
+    name: Build Android APK (:core arm64-v8a + x86_64 + Flutter UI)
+    needs: [rust-core-tests, flutter-tests]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android NDK r27c & SDK 35
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
+          echo "Using sdkmanager: $SDKMANAGER (SDK_ROOT=$SDK_ROOT)"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build libxiaobao_core.so for Android ABIs
+        working-directory: core
+        run: |
+          mkdir -p ../app/android/app/src/main/jniLibs
+          cargo ndk \
+            -t arm64-v8a \
+            -t x86_64 \
+            -o ../app/android/app/src/main/jniLibs \
+            build --release -p xb-ffi
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Sync Flutter-matched Gradle wrapper and plugin versions
+        working-directory: app
+        run: |
+          flutter create --no-pub --org org.xiaobaoclash --project-name xiaobao_clash --platforms=android /tmp/xb_template
+          cp /tmp/xb_template/android/gradlew android/
+          cp /tmp/xb_template/android/gradlew.bat android/
+          mkdir -p android/gradle/wrapper
+          cp -r /tmp/xb_template/android/gradle/wrapper/* android/gradle/wrapper/
+          cp /tmp/xb_template/android/settings.gradle.kts android/settings.gradle.kts
+          chmod +x android/gradlew
+          echo "=== Matched settings.gradle.kts ==="
+          cat android/settings.gradle.kts
+          rm -rf /tmp/xb_template
+
+      - name: Flutter pub get
+        working-directory: app
+        run: flutter pub get
+
+      - name: Build Android Debug & Release APK
+        working-directory: app
+        run: |
+          flutter build apk --debug --target-platform android-arm64,android-x64
+          flutter build apk --release --target-platform android-arm64
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaobaoclash-android-apk
+          path: |
+            app/build/app/outputs/flutter-apk/app-debug.apk
+            app/build/app/outputs/flutter-apk/app-release.apk

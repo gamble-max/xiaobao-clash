@@ -1,0 +1,60 @@
+# Build outputs
+dist/
+target/
+**/target/
+build/
+**/build/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.rs.bk
+
+# Flutter / Dart
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+app/build/
+app/.dart_tool/
+
+# Android / Gradle / NDK
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+app/android/.gradle/
+app/android/local.properties
+app/android/captures/
+app/android/**/.cxx/
+app/android/app/src/main/jniLibs/
+
+# Windows CMake
+app/windows/flutter/ephemeral/
+
+# Signing & local secrets (NEVER commit)
+*.jks
+*.keystore
+key.properties
+.env
+.env.*
+*.pem
+*.key
+*.p12
+test-configs/
+
+# Editors, agent local handoff & OS
+.agents/
+AGENTS.md
+发行版本 (Releases)/
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

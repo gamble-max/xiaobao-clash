@@ -1,0 +1,12 @@
+[package]
+name = "xb-tun-lwip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[build-dependencies]
+cc = { workspace = true }

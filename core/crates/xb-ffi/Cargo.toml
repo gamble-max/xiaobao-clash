@@ -1,0 +1,22 @@
+[package]
+name = "xb-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "xiaobao_core"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+xb-core = { path = "../xb-core" }
+xb-smart = { path = "../xb-smart" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { workspace = true }
+
+[dev-dependencies]
+libc = { workspace = true }

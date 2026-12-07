@@ -1,0 +1,18 @@
+[package]
+name = "xb-rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ipnet = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+thiserror = { workspace = true }
+xb-dns = { path = "../xb-dns" }
+xb-proto = { path = "../xb-proto" }
+xb-tls-abi = { path = "../xb-tls-abi" }
+
+[dev-dependencies]
+serde_json = { workspace = true }

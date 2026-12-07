@@ -1,0 +1,19 @@
+[package]
+name = "xb-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+xb-dns = { path = "../xb-dns" }
+xb-proto = { path = "../xb-proto" }
+xb-rules = { path = "../xb-rules" }
+xb-smart = { path = "../xb-smart" }
+xb-tls-abi = { path = "../xb-tls-abi" }
+xb-tun-lwip = { path = "../xb-tun-lwip" }
