@@ -7,10 +7,11 @@ pub mod diag;
 pub mod dns_server;
 pub mod ipc;
 pub mod log_ring;
+pub mod mixed_inbound;
 pub mod router;
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -25,7 +26,7 @@ use xb_proto::{
     IpVersionPreference, OutboundConnector, OutboundProtocol, OutboundUdpSocket, RejectConnector,
     SocketProtectFn,
 };
-use xb_rules::CompiledConfig;
+use xb_rules::{CompiledConfig, MatchContext};
 use xb_smart::{
     GroupStateSummary, MobilityState, NetworkKind, NetworkResilienceFsm, ProbeTriggerReason,
     RecoveryActions, SmartSelector, SmartSelectorConfig,
@@ -44,6 +45,9 @@ use crate::dns_server::{DnsResponder, DnsServerConfig};
 use crate::router::{ConnectionTracker, NewConnectionMeta, RouterError, RoutingGraph};
 
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// OS-level system proxy toggle callback `(enabled, port) -> Result<(), String>`.
+pub type SystemProxyFn = Arc<dyn Fn(bool, u16) -> Result<(), String> + Send + Sync>;
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -97,6 +101,12 @@ pub struct EngineStatusSnapshot {
     pub state: EngineRunState,
     pub tun_fd: Option<i32>,
     pub mtu: u16,
+    #[serde(default)]
+    pub mixed_port: Option<u16>,
+    #[serde(default)]
+    pub inbound_mode: String,
+    #[serde(default)]
+    pub system_proxy_enabled: bool,
     pub ipc_socket_path: Option<String>,
     pub rx_packets: u64,
     pub tx_packets: u64,
@@ -115,6 +125,7 @@ pub struct EngineTelemetry {
     pub rx_packets: Arc<AtomicU64>,
     pub tx_packets: Arc<AtomicU64>,
     pub active_tcp_flows: Arc<AtomicU64>,
+    pub mixed_udp_sessions: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -133,7 +144,8 @@ struct UiConnectionEntry {
 struct RunningWorker {
     stop_flag: Arc<AtomicBool>,
     #[cfg(unix)]
-    wake_write_fd: i32,
+    wake_write_fd: Option<i32>,
+    wake_tcp_addr: Option<SocketAddr>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -149,6 +161,12 @@ pub struct RuntimeSettings {
     pub fake_ip_enabled: bool,
     #[serde(default = "default_true")]
     pub sniffer_enabled: bool,
+    #[serde(default = "default_mixed_port")]
+    pub mixed_port: u16,
+    #[serde(default)]
+    pub allow_lan: bool,
+    #[serde(default = "default_true")]
+    pub system_proxy: bool,
     #[serde(default = "default_diag_tcp")]
     pub diag_tcp_target: String,
     #[serde(default = "default_diag_http")]
@@ -171,6 +189,9 @@ fn default_ipv6_mode() -> String {
 fn default_true() -> bool {
     true
 }
+fn default_mixed_port() -> u16 {
+    7890
+}
 fn default_diag_tcp() -> String {
     DiagConfig::default().direct_tcp_target
 }
@@ -192,6 +213,9 @@ impl Default for RuntimeSettings {
             ipv6_mode: default_ipv6_mode(),
             fake_ip_enabled: true,
             sniffer_enabled: true,
+            mixed_port: default_mixed_port(),
+            allow_lan: false,
+            system_proxy: true,
             diag_tcp_target: default_diag_tcp(),
             diag_http_url: default_diag_http(),
             diag_ipv6_target: default_diag_ipv6(),
@@ -200,19 +224,20 @@ impl Default for RuntimeSettings {
     }
 }
 
-struct SharedCoreState {
-    config: Arc<RwLock<Option<CompiledConfig>>>,
+pub(crate) struct SharedCoreState {
+    pub(crate) config: Arc<RwLock<Option<CompiledConfig>>>,
     dns_responder: Arc<DnsResponder>,
     routing_graph: RwLock<RoutingGraph>,
-    connections: RwLock<ConnectionTracker>,
+    pub(crate) connections: RwLock<ConnectionTracker>,
     connectors: RwLock<HashMap<String, Arc<dyn OutboundConnector>>>,
-    smart: RwLock<SmartSelector>,
+    pub(crate) smart: RwLock<SmartSelector>,
     mobility: RwLock<NetworkResilienceFsm>,
     udp_nat: Arc<Mutex<UdpNatTable>>,
     tls_registry: TlsProviderRegistry,
     protect_fd: RwLock<Option<SocketProtectFn>>,
-    settings: RwLock<RuntimeSettings>,
-    telemetry: EngineTelemetry,
+    system_proxy_hook: RwLock<Option<SystemProxyFn>>,
+    pub(crate) settings: RwLock<RuntimeSettings>,
+    pub(crate) telemetry: EngineTelemetry,
 }
 
 impl SharedCoreState {
@@ -274,7 +299,32 @@ impl SharedCoreState {
         *self.connectors.write().unwrap() = map;
     }
 
-    fn resolve_outbound(
+    pub(crate) fn match_rule(
+        &self,
+        domain: Option<&str>,
+        dst_ip: Option<IpAddr>,
+        src_ip: Option<IpAddr>,
+        dst_port: u16,
+        src_port: u16,
+        network: &str,
+    ) -> String {
+        let guard = self.config.read().unwrap();
+        let Some(cfg) = guard.as_ref() else {
+            return "DIRECT".to_string();
+        };
+        let ctx = MatchContext {
+            domain,
+            dst_ip,
+            src_ip,
+            dst_port,
+            src_port,
+            network,
+            ..Default::default()
+        };
+        cfg.match_target(&ctx).to_string()
+    }
+
+    pub(crate) fn resolve_outbound(
         &self,
         rule_target: &str,
         flow_key: Option<&str>,
@@ -331,6 +381,9 @@ struct EngineLifecycle {
     state: EngineRunState,
     tun_fd: Option<i32>,
     mtu: u16,
+    mixed_port: Option<u16>,
+    inbound_mode: String,
+    system_proxy_enabled: bool,
     ipc_socket_path: Option<String>,
     worker: Option<RunningWorker>,
 }
@@ -339,6 +392,8 @@ struct EngineLifecycle {
 ///
 /// On Android, `tun_fd` is borrowed from `VpnService`'s `ParcelFileDescriptor`
 /// while running; the Kotlin service closes `ParcelFileDescriptor` after [`Engine::stop`].
+/// On Desktop (Windows / macOS / Linux), [`Engine::start_mixed_proxy_addr`] runs a local
+/// HTTP + SOCKS5 mixed inbound sharing the exact same rule engine, router, and outbound stack.
 pub struct Engine {
     shared: Arc<SharedCoreState>,
     lifecycle: RwLock<EngineLifecycle>,
@@ -378,6 +433,7 @@ impl Engine {
             udp_nat: Arc::new(Mutex::new(UdpNatTable::default())),
             tls_registry: TlsProviderRegistry::default(),
             protect_fd: RwLock::new(None),
+            system_proxy_hook: RwLock::new(None),
             settings: RwLock::new(RuntimeSettings::default()),
             telemetry: EngineTelemetry::default(),
         });
@@ -389,6 +445,9 @@ impl Engine {
                 state: EngineRunState::Stopped,
                 tun_fd: None,
                 mtu: 1500,
+                mixed_port: None,
+                inbound_mode: "stopped".to_string(),
+                system_proxy_enabled: false,
                 ipc_socket_path: None,
                 worker: None,
             }),
@@ -397,6 +456,64 @@ impl Engine {
 
     pub fn set_ipc_socket_path(&self, path: impl Into<String>) {
         self.lifecycle.write().unwrap().ipc_socket_path = Some(path.into());
+    }
+
+    /// Registers an OS-specific system proxy toggle hook `(enabled, port) -> Result<(), String>`.
+    pub fn set_system_proxy_hook(&self, hook: Option<SystemProxyFn>) {
+        *self.shared.system_proxy_hook.write().unwrap() = hook;
+    }
+
+    /// Enables or disables the OS system proxy pointing to the active `mixed_port`.
+    pub fn set_system_proxy(&self, enabled: bool) -> Result<bool, String> {
+        let (port, was_enabled) = {
+            let lc = self.lifecycle.read().unwrap();
+            (
+                lc.mixed_port
+                    .unwrap_or_else(|| self.runtime_settings().mixed_port),
+                lc.system_proxy_enabled,
+            )
+        };
+        if enabled && port == 0 {
+            return Err("mixed inbound port not active".to_string());
+        }
+        let hook = self.shared.system_proxy_hook.read().unwrap().clone();
+        match hook {
+            Some(cb) => cb(enabled, port)?,
+            None => {
+                if enabled {
+                    return Err("system_proxy_unsupported_on_this_target".to_string());
+                }
+                if !was_enabled {
+                    return Ok(false);
+                }
+            }
+        }
+        self.lifecycle.write().unwrap().system_proxy_enabled = enabled;
+        log_ring::log_info(
+            "sysproxy",
+            format!(
+                "system proxy {} (port={port})",
+                if enabled { "enabled" } else { "disabled" }
+            ),
+        );
+        Ok(enabled)
+    }
+
+    /// Computes the bind address for mixed proxy mode from CLI/UI settings.
+    pub fn resolve_mixed_bind_addr(
+        &self,
+        requested_port: Option<u16>,
+        allow_lan_override: Option<bool>,
+    ) -> SocketAddr {
+        let settings = self.runtime_settings();
+        let port = requested_port.unwrap_or(settings.mixed_port);
+        let allow_lan = allow_lan_override.unwrap_or(settings.allow_lan);
+        let ip = if allow_lan {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        };
+        SocketAddr::new(ip, port)
     }
 
     /// Registers an OS socket-protection hook (e.g. Android `VpnService.protect(fd)`).
@@ -488,6 +605,9 @@ impl Engine {
     pub fn update_runtime_settings(&self, mut next: RuntimeSettings) -> RuntimeSettings {
         next.mtu = next.mtu.clamp(576, 9000);
         next.diag_timeout_ms = next.diag_timeout_ms.clamp(500, 15_000);
+        if next.mixed_port != 0 {
+            next.mixed_port = next.mixed_port.max(1024);
+        }
         log_ring::set_log_level(&next.log_level);
         self.shared
             .dns_responder
@@ -781,6 +901,8 @@ impl Engine {
         lc.state = EngineRunState::Starting;
         lc.tun_fd = Some(tun_fd);
         lc.mtu = effective_mtu;
+        lc.mixed_port = None;
+        lc.inbound_mode = "tun".to_string();
 
         let shared = self.shared.clone();
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -810,7 +932,8 @@ impl Engine {
         lc.worker = Some(RunningWorker {
             stop_flag,
             #[cfg(unix)]
-            wake_write_fd,
+            wake_write_fd: Some(wake_write_fd),
+            wake_tcp_addr: None,
             thread: Some(thread),
         });
         lc.state = EngineRunState::Running;
@@ -821,26 +944,129 @@ impl Engine {
         Ok(())
     }
 
+    /// Starts a desktop mixed-port proxy inbound (HTTP + SOCKS5 TCP & UDP) on `bind_addr`.
+    pub fn start_mixed_proxy_addr(
+        &self,
+        bind_addr: SocketAddr,
+        config_yaml: Option<&str>,
+    ) -> Result<SocketAddr, CoreError> {
+        if let Some(yaml) = config_yaml {
+            if !yaml.trim().is_empty() {
+                self.reload_config_yaml(yaml)?;
+            }
+        }
+
+        let mut lc = self.lifecycle.write().unwrap();
+        if lc.worker.is_some() {
+            return Err(CoreError::AlreadyRunning);
+        }
+
+        let std_listener = std::net::TcpListener::bind(bind_addr)?;
+        std_listener.set_nonblocking(true)?;
+        let actual_addr = std_listener.local_addr()?;
+        let actual_port = actual_addr.port();
+
+        lc.state = EngineRunState::Starting;
+        lc.tun_fd = None;
+        lc.mixed_port = Some(actual_port);
+        lc.inbound_mode = "mixed".to_string();
+
+        let wake_addr = match actual_addr {
+            SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), actual_port)
+            }
+            SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), actual_port)
+            }
+            other => other,
+        };
+
+        let shared = self.shared.clone();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = stop_flag.clone();
+
+        let thread = std::thread::Builder::new()
+            .name("xb-mixed-inbound".into())
+            .stack_size(4 * 1024 * 1024)
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .thread_stack_size(4 * 1024 * 1024)
+                    .enable_all()
+                    .thread_name("xb-mixed-relay")
+                    .build()
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        warn!(?e, "failed to create Tokio mixed inbound runtime");
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let listener = tokio::net::TcpListener::from_std(std_listener)
+                        .expect("valid mixed TcpListener");
+                    crate::mixed_inbound::serve_mixed_listener(
+                        listener,
+                        actual_port,
+                        stop_clone,
+                        shared,
+                    )
+                    .await;
+                });
+                rt.shutdown_timeout(Duration::from_millis(500));
+            })?;
+
+        lc.worker = Some(RunningWorker {
+            stop_flag,
+            #[cfg(unix)]
+            wake_write_fd: None,
+            wake_tcp_addr: Some(wake_addr),
+            thread: Some(thread),
+        });
+        lc.state = EngineRunState::Running;
+        log_ring::log_info(
+            "engine",
+            format!("Mixed proxy engine started listen={actual_addr}"),
+        );
+        Ok(actual_addr)
+    }
+
     pub fn stop(&self) {
-        let worker = {
+        let (worker, was_sys_proxy, mixed_port) = {
             let mut lc = self.lifecycle.write().unwrap();
+            let was_sys = lc.system_proxy_enabled;
+            let mport = lc.mixed_port;
             lc.state = EngineRunState::Stopped;
             lc.tun_fd = None;
-            lc.worker.take()
+            lc.mixed_port = None;
+            lc.inbound_mode = "stopped".to_string();
+            lc.system_proxy_enabled = false;
+            (lc.worker.take(), was_sys, mport)
         };
+        if was_sys_proxy {
+            let hook = self.shared.system_proxy_hook.read().unwrap().clone();
+            if let Some(cb) = hook {
+                let _ = cb(false, mixed_port.unwrap_or(0));
+            }
+        }
         if let Some(mut w) = worker {
             w.stop_flag.store(true, Ordering::Release);
             #[cfg(unix)]
-            unsafe {
-                let b = [1u8];
-                let _ = libc::write(w.wake_write_fd, b.as_ptr().cast::<libc::c_void>(), 1);
-                libc::close(w.wake_write_fd);
+            if let Some(wake_fd) = w.wake_write_fd {
+                unsafe {
+                    let b = [1u8];
+                    let _ = libc::write(wake_fd, b.as_ptr().cast::<libc::c_void>(), 1);
+                    libc::close(wake_fd);
+                }
+            }
+            if let Some(addr) = w.wake_tcp_addr {
+                let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200));
             }
             if let Some(handle) = w.thread.take() {
                 let _ = handle.join();
             }
         }
-        info!("xb-core TUN engine stopped");
+        info!("xb-core engine stopped");
     }
 
     pub fn notify_network_change(
@@ -902,6 +1128,9 @@ impl Engine {
             state: lc.state,
             tun_fd: lc.tun_fd,
             mtu: lc.mtu,
+            mixed_port: lc.mixed_port,
+            inbound_mode: lc.inbound_mode.clone(),
+            system_proxy_enabled: lc.system_proxy_enabled,
             ipc_socket_path: lc.ipc_socket_path.clone(),
             rx_packets: self.shared.telemetry.rx_packets.load(Ordering::Relaxed),
             tx_packets: self.shared.telemetry.tx_packets.load(Ordering::Relaxed),
@@ -910,7 +1139,12 @@ impl Engine {
                 .telemetry
                 .active_tcp_flows
                 .load(Ordering::Relaxed),
-            active_udp_nat: self.shared.udp_nat.lock().map(|n| n.len()).unwrap_or(0),
+            active_udp_nat: self.shared.udp_nat.lock().map(|n| n.len()).unwrap_or(0)
+                + self
+                    .shared
+                    .telemetry
+                    .mixed_udp_sessions
+                    .load(Ordering::Relaxed) as usize,
             tls_provider: self.shared.tls_registry.current().name().to_string(),
             network_kind: mob.current_kind(),
             mobility_state: mob.state(),
@@ -1008,7 +1242,7 @@ async fn probe_unified_delay(
     Ok(first_ms)
 }
 
-fn unix_now_secs() -> u64 {
+pub(crate) fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1696,5 +1930,54 @@ rules:
             "unified-delay should reflect warmed 2nd request RTT (<100ms), got {ms}ms"
         );
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn tcp_ipc_auth_token_and_system_proxy_rollback_on_stop() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::AtomicBool;
+
+        let engine = Arc::new(Engine::new());
+        let sys_state = Arc::new(AtomicBool::new(false));
+        let sys_clone = sys_state.clone();
+        engine.set_system_proxy_hook(Some(Arc::new(move |enabled, _port| {
+            sys_clone.store(enabled, Ordering::Release);
+            Ok(())
+        })));
+
+        let bound_mixed = engine
+            .start_mixed_proxy_addr("127.0.0.1:0".parse().unwrap(), None)
+            .unwrap();
+        let (ipc_addr, mut ipc) = ipc::start_tcp_server(
+            engine.clone(),
+            "127.0.0.1:0".parse().unwrap(),
+            Some("tok123".to_string()),
+        )
+        .unwrap();
+
+        let send_tcp = |line: &str| -> String {
+            let mut s = std::net::TcpStream::connect(ipc_addr).unwrap();
+            s.write_all(line.as_bytes()).unwrap();
+            s.write_all(b"\n").unwrap();
+            let mut out = String::new();
+            BufReader::new(s).read_line(&mut out).unwrap();
+            out
+        };
+
+        assert!(send_tcp("PING").contains("unauthorized"));
+        assert!(send_tcp("AUTH tok123extra PING").contains("unauthorized"));
+        assert!(send_tcp("AUTH tok123 PING").contains("\"pong\":\"xiaobao-core\""));
+
+        let st = send_tcp("AUTH tok123 STATUS");
+        assert!(st.contains("\"inbound_mode\":\"mixed\""));
+        assert!(st.contains(&format!("\"mixed_port\":{}", bound_mixed.port())));
+
+        let sp = send_tcp(r#"AUTH tok123 SYSTEM_PROXY {"enabled":true}"#);
+        assert!(sp.contains("\"enabled\":true"));
+        assert!(sys_state.load(Ordering::Acquire));
+
+        engine.stop();
+        assert!(!sys_state.load(Ordering::Acquire));
+        ipc.stop();
     }
 }

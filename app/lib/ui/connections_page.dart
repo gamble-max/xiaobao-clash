@@ -78,6 +78,14 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
                   const SizedBox(height: 6),
                   _KvRow('核心版本 / 状态',
                       '${snap?.version ?? '-'} · ${snap?.state ?? 'stopped'}'),
+                  _KvRow(
+                    '入站模式 / 端口',
+                    snap == null
+                        ? '-'
+                        : (snap.isMixedMode
+                            ? 'Mixed 127.0.0.1:${snap.mixedPort ?? "-"}'
+                            : 'TUN fd=${snap.tunFd ?? "-"}'),
+                  ),
                   _KvRow('TLS ABI 提供方', snap?.tlsProvider ?? '-'),
                   _KvRow('网络形态 / 抗断流 FSM',
                       '${snap?.networkKind ?? 'None'} · ${snap?.mobilityState ?? 'Disconnected'}'),

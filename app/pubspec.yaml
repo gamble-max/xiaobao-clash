@@ -1,7 +1,7 @@
 name: xiaobao_clash
 description: XiaobaoClash cross-platform proxy client powered by xiaobao-core (Rust + C lwIP).
 publish_to: 'none'
-version: 0.1.0+1
+version: 0.2.0+2
 
 environment:
   sdk: '>=3.4.0 <4.0.0'

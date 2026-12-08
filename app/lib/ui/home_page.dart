@@ -37,6 +37,9 @@ class HomePage extends StatelessWidget {
     this.testingGroup,
     this.onTestAllNodes,
     this.onTestGroupNodes,
+    this.isDesktop = false,
+    this.onToggleSystemProxy,
+    this.onCopyProxyEnv,
   });
 
   final EngineStatusSnapshot? snapshot;
@@ -57,6 +60,9 @@ class HomePage extends StatelessWidget {
   final String? testingGroup;
   final Future<void> Function()? onTestAllNodes;
   final Future<void> Function(String group)? onTestGroupNodes;
+  final bool isDesktop;
+  final Future<void> Function(bool enabled)? onToggleSystemProxy;
+  final VoidCallback? onCopyProxyEnv;
 
   void _openDiagnosticsSheet(BuildContext context) {
     showModalBottomSheet<void>(
@@ -229,7 +235,9 @@ class HomePage extends StatelessWidget {
                   icon: Icon(
                     connected ? Icons.stop_rounded : Icons.play_arrow_rounded,
                   ),
-                  label: Text(connected ? '断开' : '启动 VPN'),
+                  label: Text(
+                    connected ? '断开' : (isDesktop ? '启动代理' : '启动 VPN'),
+                  ),
                 ),
               ],
             ),
@@ -238,12 +246,20 @@ class HomePage extends StatelessWidget {
               spacing: 8,
               runSpacing: 8,
               children: [
-                _MetricPill(
-                  label: 'TUN',
-                  value: snapshot?.tunFd != null
-                      ? 'fd ${snapshot!.tunFd} · MTU ${snapshot!.mtu}'
-                      : '待命 · MTU ${snapshot?.mtu ?? 1500}',
-                ),
+                if (isDesktop || snapshot?.isMixedMode == true)
+                  _MetricPill(
+                    label: 'Mixed',
+                    value: snapshot?.mixedPort != null
+                        ? '127.0.0.1:${snapshot!.mixedPort}'
+                        : '待命 (HTTP+SOCKS5)',
+                  )
+                else
+                  _MetricPill(
+                    label: 'TUN',
+                    value: snapshot?.tunFd != null
+                        ? 'fd ${snapshot!.tunFd} · MTU ${snapshot!.mtu}'
+                        : '待命 · MTU ${snapshot?.mtu ?? 1500}',
+                  ),
                 _MetricPill(
                   label: 'RX / TX 包',
                   value:
@@ -280,6 +296,26 @@ class HomePage extends StatelessWidget {
                           )
                         : const Icon(Icons.speed_rounded, size: 18),
                     label: Text(testingGroup == '*' ? '测速中...' : '全部测速'),
+                  ),
+                if (isDesktop && connected && onToggleSystemProxy != null)
+                  FilterChip(
+                    key: const Key('toggle_system_proxy_chip'),
+                    avatar: Icon(
+                      snapshot?.systemProxyEnabled == true
+                          ? Icons.public
+                          : Icons.public_off_outlined,
+                      size: 16,
+                    ),
+                    label: const Text('系统代理'),
+                    selected: snapshot?.systemProxyEnabled == true,
+                    onSelected: busy ? null : (v) => onToggleSystemProxy!(v),
+                  ),
+                if (isDesktop && connected && onCopyProxyEnv != null)
+                  ActionChip(
+                    key: const Key('copy_proxy_env_chip'),
+                    avatar: const Icon(Icons.terminal_rounded, size: 16),
+                    label: const Text('复制终端代理'),
+                    onPressed: onCopyProxyEnv,
                   ),
                 if (snapshot != null)
                   Text(

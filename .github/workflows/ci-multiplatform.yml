@@ -1,0 +1,344 @@
+name: XiaobaoClash Multi-Platform CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  rust-core-tests:
+    name: Rust + C lwIP Workspace Tests (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Check Rust formatting
+        working-directory: core
+        run: cargo fmt --all -- --check
+      - name: Run cargo test
+        working-directory: core
+        run: cargo test --workspace
+      - name: Run cargo clippy
+        working-directory: core
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  flutter-tests:
+    name: Flutter Analyze & Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Flutter pub get, analyze, and test
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+
+  android-apk:
+    name: Build Android APK (:core arm64-v8a + x86_64 + Flutter UI)
+    needs: [rust-core-tests, flutter-tests]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android NDK r27c & SDK 35
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
+          echo "Using sdkmanager: $SDKMANAGER (SDK_ROOT=$SDK_ROOT)"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build libxiaobao_core.so for Android ABIs
+        working-directory: core
+        run: |
+          mkdir -p ../app/android/app/src/main/jniLibs
+          cargo ndk \
+            -t arm64-v8a \
+            -t x86_64 \
+            -o ../app/android/app/src/main/jniLibs \
+            build --release -p xb-ffi
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Sync Flutter-matched Gradle wrapper and plugin versions
+        working-directory: app
+        run: |
+          TPL="${RUNNER_TEMP}/xb_android_tpl"
+          rm -rf "$TPL"
+          flutter create --no-pub --org org.xiaobaoclash --project-name xiaobao_clash --platforms=android "$TPL"
+          cp "$TPL/android/gradlew" android/
+          cp "$TPL/android/gradlew.bat" android/
+          mkdir -p android/gradle/wrapper
+          cp -r "$TPL/android/gradle/wrapper/"* android/gradle/wrapper/
+          cp "$TPL/android/settings.gradle.kts" android/settings.gradle.kts
+          chmod +x android/gradlew
+          rm -rf "$TPL"
+
+      - name: Flutter pub get
+        working-directory: app
+        run: flutter pub get
+
+      - name: Build Android Debug & Release APK
+        working-directory: app
+        run: |
+          flutter build apk --debug --target-platform android-arm64,android-x64
+          flutter build apk --release --target-platform android-arm64
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaobaoclash-android-apk
+          path: |
+            app/build/app/outputs/flutter-apk/app-debug.apk
+            app/build/app/outputs/flutter-apk/app-release.apk
+
+  windows-x64:
+    name: Build Windows x64 (xiaobao-core.exe + Flutter Desktop)
+    needs: [rust-core-tests, flutter-tests]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      - name: Build xiaobao-core.exe (Release)
+        working-directory: core
+        run: cargo build --release --bin xiaobao-core
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Prepare Windows runner and build Release bundle
+        working-directory: app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tpl = Join-Path $env:RUNNER_TEMP "xb_win_tpl"
+          if (Test-Path $tpl) { Remove-Item -Recurse -Force $tpl }
+          flutter create --no-pub --org org.xiaobaoclash --project-name xiaobao_clash --platforms=windows $tpl
+          Get-ChildItem "$tpl\windows" | ForEach-Object { Copy-Item $_.FullName -Destination "windows" -Recurse -Force }
+          Remove-Item -Recurse -Force $tpl
+
+          $mainCpp = "windows\runner\main.cpp"
+          if (Test-Path $mainCpp) {
+            $src = Get-Content $mainCpp -Raw
+            $src = $src -replace 'window\.Create\(L"xiaobao_clash",\s*origin,\s*size\)', 'window.Create(L"XiaobaoClash", origin, size)'
+            $src = $src -replace 'Win32Window::Size size\(1280,\s*720\)', 'Win32Window::Size size(1080, 740)'
+            Set-Content -Path $mainCpp -Value $src -NoNewline
+          }
+
+          $rcPath = "windows\runner\Runner.rc"
+          if (Test-Path $rcPath) {
+            $rc = Get-Content $rcPath -Raw
+            $rc = $rc -replace 'com\.example', 'org.xiaobaoclash'
+            $rc = $rc -replace 'VALUE "FileDescription", "xiaobao_clash"', 'VALUE "FileDescription", "XiaobaoClash"'
+            $rc = $rc -replace 'VALUE "ProductName", "xiaobao_clash"', 'VALUE "ProductName", "XiaobaoClash"'
+            Set-Content -Path $rcPath -Value $rc -NoNewline
+          }
+
+          flutter config --enable-windows-desktop
+          flutter pub get
+          flutter build windows --release
+
+          $relDir = "build\windows\x64\runner\Release"
+          if (-not (Test-Path $relDir)) { $relDir = "build\windows\runner\Release" }
+          if (Test-Path "dist") { Remove-Item -Recurse -Force "dist" }
+          New-Item -ItemType Directory -Force -Path "dist\XiaobaoClash" | Out-Null
+          Copy-Item "$relDir\*" "dist\XiaobaoClash" -Recurse -Force
+          Copy-Item "..\core\target\release\xiaobao-core.exe" "dist\XiaobaoClash\xiaobao-core.exe" -Force
+
+          if (-not (Test-Path "dist\XiaobaoClash\xiaobao_clash.exe") -or -not (Test-Path "dist\XiaobaoClash\xiaobao-core.exe")) {
+            throw "Missing expected Windows release binaries"
+          }
+          Compress-Archive -Path "dist\XiaobaoClash" -DestinationPath "XiaobaoClash-windows-x64.zip" -Force
+
+      - name: Upload Windows x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaobaoclash-windows-x64
+          path: app/XiaobaoClash-windows-x64.zip
+
+  linux-x64:
+    name: Build Linux x64 (xiaobao-core + Flutter GTK)
+    needs: [rust-core-tests, flutter-tests]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GTK & CMake dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      - name: Build xiaobao-core (Release)
+        working-directory: core
+        run: cargo build --release --bin xiaobao-core
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Prepare Linux runner and package bundle
+        working-directory: app
+        run: |
+          set -euo pipefail
+          TPL="${RUNNER_TEMP}/xb_linux_tpl"
+          rm -rf "$TPL"
+          flutter create --no-pub --org org.xiaobaoclash --project-name xiaobao_clash --platforms=linux "$TPL"
+          mkdir -p linux
+          cp -r "$TPL/linux/"* linux/
+          rm -rf "$TPL"
+
+          if [ -f linux/runner/my_application.cc ]; then
+            sed -i 's/gtk_header_bar_set_title(header_bar, "xiaobao_clash")/gtk_header_bar_set_title(header_bar, "XiaobaoClash")/g' linux/runner/my_application.cc
+            sed -i 's/gtk_window_set_title(window, "xiaobao_clash")/gtk_window_set_title(window, "XiaobaoClash")/g' linux/runner/my_application.cc
+            sed -i 's/gtk_window_set_default_size(window, 1280, 720)/gtk_window_set_default_size(window, 1080, 740)/g' linux/runner/my_application.cc
+          elif [ -f linux/my_application.cc ]; then
+            sed -i 's/"xiaobao_clash"/"XiaobaoClash"/g' linux/my_application.cc
+            sed -i 's/1280, 720/1080, 740/g' linux/my_application.cc
+          fi
+
+          flutter config --enable-linux-desktop
+          flutter pub get
+          flutter build linux --release
+
+          BUNDLE_DIR="build/linux/x64/release/bundle"
+          test -d "$BUNDLE_DIR"
+          rm -rf dist && mkdir -p dist/XiaobaoClash
+          cp -a "$BUNDLE_DIR/." dist/XiaobaoClash/
+          cp ../core/target/release/xiaobao-core dist/XiaobaoClash/xiaobao-core
+          chmod +x dist/XiaobaoClash/xiaobao-core dist/XiaobaoClash/xiaobao_clash
+          tar -C dist -czf XiaobaoClash-linux-x64.tar.gz XiaobaoClash
+
+      - name: Upload Linux x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaobaoclash-linux-x64
+          path: app/XiaobaoClash-linux-x64.tar.gz
+
+  macos-universal:
+    name: Build macOS Universal (arm64 + x86_64 xiaobao-core + Flutter App)
+    needs: [rust-core-tests, flutter-tests]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      - name: Build Universal xiaobao-core (arm64 + x86_64)
+        working-directory: core
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-darwin --bin xiaobao-core
+          cargo build --release --target x86_64-apple-darwin --bin xiaobao-core
+          mkdir -p target/universal
+          lipo -create \
+            target/aarch64-apple-darwin/release/xiaobao-core \
+            target/x86_64-apple-darwin/release/xiaobao-core \
+            -output target/universal/xiaobao-core
+          chmod +x target/universal/xiaobao-core
+          file target/universal/xiaobao-core
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Prepare macOS runner (no App Sandbox) and package .app
+        working-directory: app
+        run: |
+          set -euo pipefail
+          TPL="${RUNNER_TEMP}/xb_macos_tpl"
+          rm -rf "$TPL"
+          flutter create --no-pub --org org.xiaobaoclash --project-name xiaobao_clash --platforms=macos "$TPL"
+          mkdir -p macos
+          cp -r "$TPL/macos/"* macos/
+          rm -rf "$TPL"
+
+          for ent in macos/Runner/Release.entitlements macos/Runner/DebugProfile.entitlements; do
+            if [ -f "$ent" ]; then
+              /usr/libexec/PlistBuddy -c "Set :com.apple.security.app-sandbox false" "$ent" 2>/dev/null || \
+                /usr/libexec/PlistBuddy -c "Add :com.apple.security.app-sandbox bool false" "$ent"
+              /usr/libexec/PlistBuddy -c "Set :com.apple.security.network.client true" "$ent" 2>/dev/null || \
+                /usr/libexec/PlistBuddy -c "Add :com.apple.security.network.client bool true" "$ent"
+              /usr/libexec/PlistBuddy -c "Set :com.apple.security.network.server true" "$ent" 2>/dev/null || \
+                /usr/libexec/PlistBuddy -c "Add :com.apple.security.network.server bool true" "$ent"
+            fi
+          done
+
+          if [ -f macos/Runner/Info.plist ]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName XiaobaoClash" macos/Runner/Info.plist 2>/dev/null || \
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string XiaobaoClash" macos/Runner/Info.plist
+          fi
+
+          flutter config --enable-macos-desktop
+          flutter pub get
+          flutter build macos --release
+
+          APP_SRC="$(find build/macos/Build/Products/Release -maxdepth 1 -name '*.app' -print | sed -n '1p')"
+          test -n "$APP_SRC"
+          rm -rf dist && mkdir -p dist
+          ditto "$APP_SRC" dist/XiaobaoClash.app
+          cp ../core/target/universal/xiaobao-core dist/XiaobaoClash.app/Contents/MacOS/xiaobao-core
+          chmod +x dist/XiaobaoClash.app/Contents/MacOS/xiaobao-core
+          codesign --force --deep --sign - dist/XiaobaoClash.app
+          ditto -c -k --sequesterRsrc --keepParent dist/XiaobaoClash.app XiaobaoClash-macos-universal.zip
+
+      - name: Upload macOS Universal artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaobaoclash-macos-universal
+          path: app/XiaobaoClash-macos-universal.zip

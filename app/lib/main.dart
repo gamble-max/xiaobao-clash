@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'core/desktop_bridge.dart';
 import 'core/ipc_client.dart';
 import 'sync/cloud_sync.dart';
 import 'ui/connections_page.dart';
@@ -117,8 +118,9 @@ class XiaobaoShell extends StatefulWidget {
 class _XiaobaoShellState extends State<XiaobaoShell> {
   late final CoreIpcClient _ipc = widget.ipcClient ?? CoreIpcClient();
   late final PlatformVpnBridge _bridge =
-      widget.vpnBridge ?? const PlatformVpnBridge();
+      widget.vpnBridge ?? createDefaultPlatformBridge();
 
+  AppLifecycleListener? _lifecycleListener;
   Timer? _pollTimer;
   int _navIndex = 0;
   int _missedStatusPolls = 0;
@@ -156,6 +158,14 @@ class _XiaobaoShellState extends State<XiaobaoShell> {
     if (_snapshot != null) {
       _applySnapshot(_snapshot!);
     }
+    _lifecycleListener = AppLifecycleListener(
+      onExitRequested: () async {
+        if (_bridge.isDesktop) {
+          await _bridge.stopVpn();
+        }
+        return AppExitResponse.exit;
+      },
+    );
     _bootstrap();
   }
 
@@ -249,8 +259,14 @@ class _XiaobaoShellState extends State<XiaobaoShell> {
   void _applySnapshot(EngineStatusSnapshot snap) {
     _snapshot = snap;
     _connected = snap.isRunning;
-    _statusLine =
-        'Core v${snap.version} · ${snap.state} · TUN fd=${snap.tunFd ?? '-'} · MTU=${snap.mtu}';
+    if (snap.isMixedMode) {
+      final sysLabel = snap.systemProxyEnabled ? ' · 系统代理已开启' : '';
+      _statusLine =
+          'Core v${snap.version} · ${snap.state} · Mixed 127.0.0.1:${snap.mixedPort ?? "-"}$sysLabel';
+    } else {
+      _statusLine =
+          'Core v${snap.version} · ${snap.state} · TUN fd=${snap.tunFd ?? '-'} · MTU=${snap.mtu}';
+    }
   }
 
   Future<void> _refreshAll() async {
@@ -384,13 +400,46 @@ class _XiaobaoShellState extends State<XiaobaoShell> {
     if (_busy) return;
     setState(() => _busy = true);
     try {
-      await _bridge.restartVpn();
-      await Future<void>.delayed(const Duration(milliseconds: 500));
-      await _ipc.setSettings(_settings);
+      final restarted = await _bridge.restartVpn();
+      if (!_ipc.hasCustomTransport) {
+        _ipc.socketPath = await _bridge.getIpcSocketPath();
+      }
+      if (restarted) {
+        await _ipc.setSettings(_settings);
+      } else if (mounted && _bridge.lastStartError != null) {
+        setState(() => _statusLine = _bridge.lastStartError!);
+      }
       await _refreshAll();
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  Future<void> _toggleSystemProxy(bool enabled) async {
+    final res = await _ipc.setSystemProxy(enabled);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(res.message),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+    await _refreshAll();
+  }
+
+  Future<void> _copyProxyEnv() async {
+    final port = _snapshot?.mixedPort ?? _settings.mixedPort;
+    final cmd = Platform.isWindows
+        ? '\$env:HTTPS_PROXY="http://127.0.0.1:$port"; \$env:HTTP_PROXY="http://127.0.0.1:$port"; \$env:ALL_PROXY="socks5://127.0.0.1:$port"'
+        : 'export https_proxy=http://127.0.0.1:$port http_proxy=http://127.0.0.1:$port all_proxy=socks5://127.0.0.1:$port';
+    await Clipboard.setData(ClipboardData(text: cmd));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('已复制终端代理环境变量 (127.0.0.1:$port)'),
+        duration: const Duration(seconds: 2),
+      ),
+    );
   }
 
   Future<String> _buildFullDiagnosticLogBundle() async {
@@ -398,7 +447,7 @@ class _XiaobaoShellState extends State<XiaobaoShell> {
     buf.writeln('=== XiaobaoClash Diagnostic Log Bundle ===');
     buf.writeln('Timestamp (UTC): ${DateTime.now().toUtc().toIso8601String()}');
     buf.writeln('Platform: ${Platform.operatingSystem} ${Platform.operatingSystemVersion}');
-    buf.writeln('IPC Socket Path: ${_ipc.socketPath ?? "(null)"}');
+    buf.writeln('IPC Endpoint: ${_ipc.redactedSocketPath ?? "(null)"}');
     buf.writeln('Active Config Path: ${_activeConfigPath ?? "(null)"}');
     buf.writeln('Saved YAML Length: ${_savedYaml.length} bytes');
     buf.writeln('UI Connected Flag: $_connected | Status Line: $_statusLine');
@@ -443,7 +492,11 @@ class _XiaobaoShellState extends State<XiaobaoShell> {
     buf.writeln('');
 
     final logcat = await _bridge.collectAndroidLogcat();
-    buf.writeln('--- ANDROID LOGCAT (last 400 lines) ---');
+    buf.writeln(
+      _bridge.isDesktop
+          ? '--- DESKTOP SIDECAR LOGS (last 400 lines) ---'
+          : '--- ANDROID LOGCAT (last 400 lines) ---',
+    );
     buf.writeln(logcat.isEmpty ? '(empty)' : logcat);
     return buf.toString();
   }
@@ -454,17 +507,37 @@ class _XiaobaoShellState extends State<XiaobaoShell> {
     try {
       if (_connected) {
         await _bridge.stopVpn();
+        if (!_ipc.hasCustomTransport && _bridge.isDesktop) {
+          _ipc.socketPath = null;
+        }
+        if (mounted && _bridge.isDesktop) {
+          setState(() {
+            _connected = false;
+            _statusLine = '核心待命（未连接）';
+          });
+        }
       } else {
         final started = await _bridge.startVpn();
-        if (!started && mounted) {
-          setState(() => _statusLine = 'VPN 授权未通过或当前平台不支持本地 VpnService');
+        if (!mounted) return;
+        if (!started) {
+          setState(
+            () => _statusLine =
+                _bridge.lastStartError ?? 'VPN 授权未通过或当前平台不支持本地 VpnService',
+          );
+          return;
         }
+        if (!_ipc.hasCustomTransport) {
+          _ipc.socketPath = await _bridge.getIpcSocketPath();
+        }
+        await _ipc.setSettings(_settings);
       }
-      await Future<void>.delayed(const Duration(milliseconds: 350));
+      if (!_bridge.isDesktop) {
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+      }
       await _refreshAll();
     } on PlatformException catch (e) {
       if (mounted) {
-        setState(() => _statusLine = 'VPN 错误: ${e.message ?? e.code}');
+        setState(() => _statusLine = '核心错误: ${e.message ?? e.code}');
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -652,6 +725,8 @@ class _XiaobaoShellState extends State<XiaobaoShell> {
   @override
   void dispose() {
     _pollTimer?.cancel();
+    _lifecycleListener?.dispose();
+    unawaited(_bridge.dispose());
     super.dispose();
   }
 
@@ -677,6 +752,9 @@ class _XiaobaoShellState extends State<XiaobaoShell> {
         testingGroup: _testingGroup,
         onTestAllNodes: _testAllNodes,
         onTestGroupNodes: _testGroupNodes,
+        isDesktop: _bridge.isDesktop,
+        onToggleSystemProxy: _bridge.isDesktop ? _toggleSystemProxy : null,
+        onCopyProxyEnv: _bridge.isDesktop ? _copyProxyEnv : null,
       ),
       ProfilesPage(
         initialYaml: _savedYaml,
@@ -706,57 +784,109 @@ class _XiaobaoShellState extends State<XiaobaoShell> {
         onExportLogFile: _bridge.exportDiagnosticLog,
         onRestartCore: _restartCoreVpn,
         onOpenSyncPage: () => _openSyncPage(context),
+        isDesktop: _bridge.isDesktop,
       ),
     ];
 
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('XiaobaoClash'),
-        centerTitle: false,
-        actions: [
-          if (widget.onCycleThemeMode != null)
-            IconButton(
-              tooltip: '切换明暗主题',
-              onPressed: widget.onCycleThemeMode,
-              icon: Icon(_themeIcon()),
-            ),
-        ],
-      ),
-      body: IndexedStack(
-        index: _navIndex,
-        children: pages,
-      ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _navIndex,
-        onDestinationSelected: (idx) {
-          setState(() => _navIndex = idx);
-          if (idx == 2 || idx == 3) {
-            _refreshAll();
-          }
-        },
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.shield_outlined),
-            selectedIcon: Icon(Icons.shield),
-            label: '场景',
+    void onNavSelect(int idx) {
+      setState(() => _navIndex = idx);
+      if (idx == 2 || idx == 3) {
+        _refreshAll();
+      }
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final wideDesktop = constraints.maxWidth >= 900;
+        final stack = IndexedStack(
+          index: _navIndex,
+          children: pages,
+        );
+        return Scaffold(
+          appBar: AppBar(
+            title: const Text('XiaobaoClash'),
+            centerTitle: false,
+            actions: [
+              if (widget.onCycleThemeMode != null)
+                IconButton(
+                  tooltip: '切换明暗主题',
+                  onPressed: widget.onCycleThemeMode,
+                  icon: Icon(_themeIcon()),
+                ),
+            ],
           ),
-          NavigationDestination(
-            icon: Icon(Icons.description_outlined),
-            selectedIcon: Icon(Icons.description),
-            label: '配置',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.hub_outlined),
-            selectedIcon: Icon(Icons.hub),
-            label: '连接',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.tune_outlined),
-            selectedIcon: Icon(Icons.tune),
-            label: '设置',
-          ),
-        ],
-      ),
+          body: wideDesktop
+              ? Row(
+                  children: [
+                    NavigationRail(
+                      selectedIndex: _navIndex,
+                      labelType: NavigationRailLabelType.all,
+                      onDestinationSelected: onNavSelect,
+                      destinations: const [
+                        NavigationRailDestination(
+                          icon: Icon(Icons.shield_outlined),
+                          selectedIcon: Icon(Icons.shield),
+                          label: Text('场景'),
+                        ),
+                        NavigationRailDestination(
+                          icon: Icon(Icons.description_outlined),
+                          selectedIcon: Icon(Icons.description),
+                          label: Text('配置'),
+                        ),
+                        NavigationRailDestination(
+                          icon: Icon(Icons.hub_outlined),
+                          selectedIcon: Icon(Icons.hub),
+                          label: Text('连接'),
+                        ),
+                        NavigationRailDestination(
+                          icon: Icon(Icons.tune_outlined),
+                          selectedIcon: Icon(Icons.tune),
+                          label: Text('设置'),
+                        ),
+                      ],
+                    ),
+                    const VerticalDivider(width: 1, thickness: 1),
+                    Expanded(
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 980),
+                          child: stack,
+                        ),
+                      ),
+                    ),
+                  ],
+                )
+              : stack,
+          bottomNavigationBar: wideDesktop
+              ? null
+              : NavigationBar(
+                  selectedIndex: _navIndex,
+                  onDestinationSelected: onNavSelect,
+                  destinations: const [
+                    NavigationDestination(
+                      icon: Icon(Icons.shield_outlined),
+                      selectedIcon: Icon(Icons.shield),
+                      label: '场景',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.description_outlined),
+                      selectedIcon: Icon(Icons.description),
+                      label: '配置',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.hub_outlined),
+                      selectedIcon: Icon(Icons.hub),
+                      label: '连接',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.tune_outlined),
+                      selectedIcon: Icon(Icons.tune),
+                      label: '设置',
+                    ),
+                  ],
+                ),
+        );
+      },
     );
   }
 }

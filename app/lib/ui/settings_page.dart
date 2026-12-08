@@ -22,6 +22,7 @@ class SettingsPage extends StatefulWidget {
     required this.onExportLogFile,
     required this.onRestartCore,
     this.onOpenSyncPage,
+    this.isDesktop = false,
   });
 
   final RuntimeSettings settings;
@@ -34,6 +35,7 @@ class SettingsPage extends StatefulWidget {
       onExportLogFile;
   final Future<void> Function() onRestartCore;
   final VoidCallback? onOpenSyncPage;
+  final bool isDesktop;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -45,7 +47,11 @@ class _SettingsPageState extends State<SettingsPage> {
   late String _ipv6Mode = widget.settings.ipv6Mode;
   late bool _fakeIpEnabled = widget.settings.fakeIpEnabled;
   late bool _snifferEnabled = widget.settings.snifferEnabled;
+  late bool _allowLan = widget.settings.allowLan;
+  late bool _systemProxy = widget.settings.systemProxy;
 
+  late final TextEditingController _mixedPortCtrl =
+      TextEditingController(text: widget.settings.mixedPort.toString());
   late final TextEditingController _diagTcpCtrl =
       TextEditingController(text: widget.settings.diagTcpTarget);
   late final TextEditingController _diagHttpCtrl =
@@ -70,6 +76,9 @@ class _SettingsPageState extends State<SettingsPage> {
       _ipv6Mode = widget.settings.ipv6Mode;
       _fakeIpEnabled = widget.settings.fakeIpEnabled;
       _snifferEnabled = widget.settings.snifferEnabled;
+      _allowLan = widget.settings.allowLan;
+      _systemProxy = widget.settings.systemProxy;
+      _mixedPortCtrl.text = widget.settings.mixedPort.toString();
       _diagTcpCtrl.text = widget.settings.diagTcpTarget;
       _diagHttpCtrl.text = widget.settings.diagHttpUrl;
       _diagIpv6Ctrl.text = widget.settings.diagIpv6Target;
@@ -80,6 +89,7 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void dispose() {
     _statusTimer?.cancel();
+    _mixedPortCtrl.dispose();
     _diagTcpCtrl.dispose();
     _diagHttpCtrl.dispose();
     _diagIpv6Ctrl.dispose();
@@ -118,12 +128,17 @@ class _SettingsPageState extends State<SettingsPage> {
   RuntimeSettings _collectSettings() {
     final parsedTimeout =
         int.tryParse(_diagTimeoutCtrl.text.trim()) ?? widget.settings.diagTimeoutMs;
+    final parsedMixedPort =
+        int.tryParse(_mixedPortCtrl.text.trim()) ?? widget.settings.mixedPort;
     return RuntimeSettings(
       logLevel: _logLevel,
       mtu: _mtu,
       ipv6Mode: _ipv6Mode,
       fakeIpEnabled: _fakeIpEnabled,
       snifferEnabled: _snifferEnabled,
+      mixedPort: parsedMixedPort.clamp(1024, 65535),
+      allowLan: _allowLan,
+      systemProxy: _systemProxy,
       diagTcpTarget: _diagTcpCtrl.text.trim().isEmpty
           ? 'www.baidu.com:443'
           : _diagTcpCtrl.text.trim(),
@@ -289,7 +304,9 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  '自动打包 :core 内核日志 + 遥测快照 + 实时连接 + DIAG 诊断结果 + Android 原生 logcat，一键保存到「下载/XiaobaoClash」或复制发送。',
+                  widget.isDesktop
+                      ? '自动打包 :core 内核日志 + 遥测快照 + 实时连接 + DIAG 诊断结果，一键保存到「下载/XiaobaoClash」或复制发送。'
+                      : '自动打包 :core 内核日志 + 遥测快照 + 实时连接 + DIAG 诊断结果 + Android 原生 logcat，一键保存到「下载/XiaobaoClash」或复制发送。',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: scheme.onSurfaceVariant,
                   ),
@@ -392,18 +409,47 @@ class _SettingsPageState extends State<SettingsPage> {
                       setState(() => _ipv6Mode = v.first),
                 ),
                 const SizedBox(height: 14),
-                Text('TUN MTU（重启核心生效）', style: theme.textTheme.labelMedium),
-                const SizedBox(height: 6),
-                SegmentedButton<int>(
-                  segments: const [
-                    ButtonSegment(value: 1500, label: Text('1500')),
-                    ButtonSegment(value: 1420, label: Text('1420')),
-                    ButtonSegment(value: 1280, label: Text('1280')),
-                  ],
-                  selected: <int>{_mtu},
-                  onSelectionChanged: (v) => setState(() => _mtu = v.first),
-                ),
-                const SizedBox(height: 8),
+                if (widget.isDesktop) ...[
+                  TextField(
+                    key: const Key('mixed_port_field'),
+                    controller: _mixedPortCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Mixed 本地代理端口 (HTTP + SOCKS5 · 重启核心生效)',
+                      hintText: '7890',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('允许局域网设备接入 (allow-lan)'),
+                    subtitle: const Text('监听 0.0.0.0，供同一 Wi-Fi 下手机/主机共用代理'),
+                    value: _allowLan,
+                    onChanged: (v) => setState(() => _allowLan = v),
+                  ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('启动代理时自动接管系统代理'),
+                    subtitle: const Text('关闭代理或退出窗口时自动恢复系统原设置'),
+                    value: _systemProxy,
+                    onChanged: (v) => setState(() => _systemProxy = v),
+                  ),
+                ] else ...[
+                  Text('TUN MTU（重启核心生效）', style: theme.textTheme.labelMedium),
+                  const SizedBox(height: 6),
+                  SegmentedButton<int>(
+                    segments: const [
+                      ButtonSegment(value: 1500, label: Text('1500')),
+                      ButtonSegment(value: 1420, label: Text('1420')),
+                      ButtonSegment(value: 1280, label: Text('1280')),
+                    ],
+                    selected: <int>{_mtu},
+                    onSelectionChanged: (v) => setState(() => _mtu = v.first),
+                  ),
+                  const SizedBox(height: 8),
+                ],
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Fake-IP DNS 拦截'),

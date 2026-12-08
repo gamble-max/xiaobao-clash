@@ -70,13 +70,16 @@ class ProxyGroupSummary {
       };
 }
 
-/// Snapshot returned by `STATUS` over local UDS IPC.
+/// Snapshot returned by `STATUS` over local UDS / TCP IPC.
 class EngineStatusSnapshot {
   const EngineStatusSnapshot({
     required this.version,
     required this.state,
     this.tunFd,
     required this.mtu,
+    this.mixedPort,
+    this.inboundMode = 'tun',
+    this.systemProxyEnabled = false,
     this.ipcSocketPath,
     required this.rxPackets,
     required this.txPackets,
@@ -94,6 +97,9 @@ class EngineStatusSnapshot {
   final String state;
   final int? tunFd;
   final int mtu;
+  final int? mixedPort;
+  final String inboundMode;
+  final bool systemProxyEnabled;
   final String? ipcSocketPath;
   final int rxPackets;
   final int txPackets;
@@ -111,6 +117,8 @@ class EngineStatusSnapshot {
 
   bool get isRecovering => state == 'handover-recovering';
 
+  bool get isMixedMode => inboundMode == 'mixed' || mixedPort != null;
+
   factory EngineStatusSnapshot.fromJson(Map<String, dynamic> json) {
     final rawGroups = json['visible_groups'];
     final groups = rawGroups is List
@@ -119,12 +127,23 @@ class EngineStatusSnapshot {
             .map(ProxyGroupSummary.fromJson)
             .toList(growable: false)
         : const <ProxyGroupSummary>[];
+    final parsedTunFd = _asIntOrNull(json['tun_fd']);
+    final parsedMixedPort = _asIntOrNull(json['mixed_port']);
+    final rawInbound = json['inbound_mode']?.toString().trim() ?? '';
+    final resolvedInbound = rawInbound.isNotEmpty
+        ? rawInbound
+        : (parsedMixedPort != null
+            ? 'mixed'
+            : (parsedTunFd != null ? 'tun' : 'stopped'));
 
     return EngineStatusSnapshot(
       version: json['version']?.toString() ?? '0.0.0',
       state: json['state']?.toString() ?? 'stopped',
-      tunFd: _asIntOrNull(json['tun_fd']),
+      tunFd: parsedTunFd,
       mtu: _asInt(json['mtu'], 1500),
+      mixedPort: parsedMixedPort,
+      inboundMode: resolvedInbound,
+      systemProxyEnabled: json['system_proxy_enabled'] == true,
       ipcSocketPath: json['ipc_socket_path']?.toString(),
       rxPackets: _asInt(json['rx_packets'], 0),
       txPackets: _asInt(json['tx_packets'], 0),
@@ -461,6 +480,9 @@ class RuntimeSettings {
     this.ipv6Mode = 'prefer-v6',
     this.fakeIpEnabled = true,
     this.snifferEnabled = true,
+    this.mixedPort = 7890,
+    this.allowLan = false,
+    this.systemProxy = true,
     this.diagTcpTarget = 'www.baidu.com:443',
     this.diagHttpUrl = 'http://connect.rom.miui.com/generate_204',
     this.diagIpv6Target = '[2400:3200::1]:53',
@@ -472,6 +494,9 @@ class RuntimeSettings {
   final String ipv6Mode;
   final bool fakeIpEnabled;
   final bool snifferEnabled;
+  final int mixedPort;
+  final bool allowLan;
+  final bool systemProxy;
   final String diagTcpTarget;
   final String diagHttpUrl;
   final String diagIpv6Target;
@@ -483,6 +508,9 @@ class RuntimeSettings {
     String? ipv6Mode,
     bool? fakeIpEnabled,
     bool? snifferEnabled,
+    int? mixedPort,
+    bool? allowLan,
+    bool? systemProxy,
     String? diagTcpTarget,
     String? diagHttpUrl,
     String? diagIpv6Target,
@@ -494,6 +522,9 @@ class RuntimeSettings {
       ipv6Mode: ipv6Mode ?? this.ipv6Mode,
       fakeIpEnabled: fakeIpEnabled ?? this.fakeIpEnabled,
       snifferEnabled: snifferEnabled ?? this.snifferEnabled,
+      mixedPort: mixedPort ?? this.mixedPort,
+      allowLan: allowLan ?? this.allowLan,
+      systemProxy: systemProxy ?? this.systemProxy,
       diagTcpTarget: diagTcpTarget ?? this.diagTcpTarget,
       diagHttpUrl: diagHttpUrl ?? this.diagHttpUrl,
       diagIpv6Target: diagIpv6Target ?? this.diagIpv6Target,
@@ -514,6 +545,9 @@ class RuntimeSettings {
       ipv6Mode: json['ipv6_mode']?.toString() ?? 'prefer-v6',
       fakeIpEnabled: json['fake_ip_enabled'] != false,
       snifferEnabled: json['sniffer_enabled'] != false,
+      mixedPort: _asInt(json['mixed_port'], 7890),
+      allowLan: json['allow_lan'] == true,
+      systemProxy: json['system_proxy'] != false,
       diagTcpTarget: diagTcp,
       diagHttpUrl: json['diag_http_url']?.toString() ??
           'http://connect.rom.miui.com/generate_204',
@@ -529,6 +563,9 @@ class RuntimeSettings {
         'ipv6_mode': ipv6Mode,
         'fake_ip_enabled': fakeIpEnabled,
         'sniffer_enabled': snifferEnabled,
+        'mixed_port': mixedPort,
+        'allow_lan': allowLan,
+        'system_proxy': systemProxy,
         'diag_tcp_target': diagTcpTarget,
         'diag_http_url': diagHttpUrl,
         'diag_ipv6_target': diagIpv6Target,
@@ -549,13 +586,19 @@ class IpcCommandResult {
   final Map<String, dynamic>? raw;
 }
 
-/// Platform MethodChannel bridge to Android `MainActivity` / `:core` service.
+/// Platform MethodChannel bridge to Android `MainActivity` / `:core` service
+/// (subclassed by `DesktopCoreBridge` on Windows / macOS / Linux).
 class PlatformVpnBridge {
   const PlatformVpnBridge({
     MethodChannel channel = const MethodChannel('org.xiaobaoclash.app/vpn'),
   }) : _channel = channel;
 
   final MethodChannel _channel;
+
+  bool get isDesktop => false;
+  String? get lastStartError => null;
+
+  Future<void> dispose() async {}
 
   Future<bool> startVpn() async {
     try {
@@ -758,6 +801,20 @@ class CoreIpcClient {
   bool get hasCustomTransport => _transport != null;
   String? get lastError => _lastError;
 
+  /// Returns [socketPath] with any `token` query parameter stripped for safe display/export.
+  String? get redactedSocketPath {
+    final path = socketPath;
+    if (path == null || !path.startsWith('tcp://')) {
+      return path;
+    }
+    final uri = Uri.tryParse(path);
+    if (uri == null || uri.host.isEmpty || uri.port <= 0) {
+      return path;
+    }
+    final hostDisplay = uri.host.contains(':') ? '[${uri.host}]' : uri.host;
+    return 'tcp://$hostDisplay:${uri.port}';
+  }
+
   /// Formats a `SELECT` command safely for arbitrary UTF-8/space group & node names.
   static String formatSelectCommand(String group, String node) {
     final payload = jsonEncode(<String, String>{'group': group, 'node': node});
@@ -784,22 +841,44 @@ class CoreIpcClient {
     }
 
     final path = socketPath;
-    if (path == null || path.isEmpty || Platform.isWindows) {
-      _lastError = Platform.isWindows
-          ? 'Windows 端 UDS 未启用'
-          : 'IPC Socket 路径尚未就绪';
+    if (path == null || path.isEmpty) {
+      _lastError = 'IPC Socket 路径尚未就绪';
+      return null;
+    }
+
+    final isTcp = path.startsWith('tcp://');
+    if (!isTcp && Platform.isWindows) {
+      _lastError = 'Windows 端 UDS 未启用';
       return null;
     }
 
     final effectiveTimeout = overrideTimeout ?? timeout;
     Socket? sock;
     try {
-      sock = await Socket.connect(
-        InternetAddress(path, type: InternetAddressType.unix),
-        0,
-        timeout: const Duration(seconds: 2),
-      );
-      sock.add(utf8.encode('$command\n'));
+      var wireCommand = command;
+      if (isTcp) {
+        final uri = Uri.tryParse(path);
+        if (uri == null || uri.host.isEmpty || uri.port <= 0) {
+          _lastError = 'TCP IPC 地址无效: $redactedSocketPath';
+          return null;
+        }
+        final tok = uri.queryParameters['token'];
+        if (tok != null && tok.isNotEmpty && !command.startsWith('AUTH ')) {
+          wireCommand = 'AUTH $tok $command';
+        }
+        sock = await Socket.connect(
+          uri.host,
+          uri.port,
+          timeout: const Duration(seconds: 2),
+        );
+      } else {
+        sock = await Socket.connect(
+          InternetAddress(path, type: InternetAddressType.unix),
+          0,
+          timeout: const Duration(seconds: 2),
+        );
+      }
+      sock.add(utf8.encode('$wireCommand\n'));
       await sock.flush();
 
       final bytes = <int>[];
@@ -1073,6 +1152,33 @@ class CoreIpcClient {
     return IpcCommandResult(
       ok: false,
       message: map['error']?.toString() ?? '设置同步失败',
+      raw: map,
+    );
+  }
+
+  Future<IpcCommandResult> setSystemProxy(bool enabled) async {
+    final payload = jsonEncode(<String, bool>{'enabled': enabled});
+    final line = await sendCommand(
+      'SYSTEM_PROXY $payload',
+      overrideTimeout: const Duration(seconds: 3),
+    );
+    final map = _decodeObject(line);
+    if (map == null) {
+      return IpcCommandResult(
+        ok: false,
+        message: _lastError ?? '系统代理切换失败（核心未运行）',
+      );
+    }
+    if (map['ok'] == true) {
+      return IpcCommandResult(
+        ok: true,
+        message: enabled ? '已开启 OS 系统代理' : '已关闭系统代理（本地端口保持监听）',
+        raw: map,
+      );
+    }
+    return IpcCommandResult(
+      ok: false,
+      message: map['error']?.toString() ?? '系统代理切换失败',
       raw: map,
     );
   }

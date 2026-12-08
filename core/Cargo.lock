@@ -287,6 +287,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
+name = "errno"
+version = "0.3.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
+dependencies = [
+ "libc",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -998,6 +1008,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook-registry"
+version = "1.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
+dependencies = [
+ "errno",
+ "libc",
+]
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1112,6 +1132,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
@@ -1521,7 +1542,7 @@ dependencies = [
 
 [[package]]
 name = "xb-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
@@ -1538,8 +1559,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "xb-daemon"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "xb-core",
+]
+
+[[package]]
 name = "xb-dns"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1552,7 +1585,7 @@ dependencies = [
 
 [[package]]
 name = "xb-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jni",
  "libc",
@@ -1565,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "xb-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1597,7 +1630,7 @@ dependencies = [
 
 [[package]]
 name = "xb-rules"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ipnet",
  "regex",
@@ -1612,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "xb-smart"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1623,7 +1656,7 @@ dependencies = [
 
 [[package]]
 name = "xb-tls-abi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -1644,7 +1677,7 @@ dependencies = [
 
 [[package]]
 name = "xb-tun-lwip"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc",
  "thiserror 2.0.21",

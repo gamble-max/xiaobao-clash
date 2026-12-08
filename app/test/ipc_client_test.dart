@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xiaobao_clash/core/ipc_client.dart';
@@ -189,6 +190,80 @@ void main() {
       final badJsonClient = CoreIpcClient(transport: (_) async => '{broken');
       expect(await badJsonClient.getStatus(), isNull);
       expect(await badJsonClient.getGroups(), isEmpty);
+    });
+
+    test('parses Mixed inbound snapshot and desktop RuntimeSettings fields', () {
+      final snap = EngineStatusSnapshot.fromJson(<String, dynamic>{
+        'version': '0.2.0',
+        'state': 'running',
+        'mtu': 1500,
+        'mixed_port': 7890,
+        'inbound_mode': 'mixed',
+        'system_proxy_enabled': true,
+        'rx_packets': 12,
+        'tx_packets': 18,
+        'active_tcp_flows': 2,
+        'active_udp_nat': 1,
+        'tls_provider': 'xiaobao-rustls-ring-v1',
+        'network_kind': 'Wifi',
+        'mobility_state': 'Stable',
+        'loaded_proxies': 5,
+        'loaded_rules': 40,
+      });
+      expect(snap.isRunning, isTrue);
+      expect(snap.isMixedMode, isTrue);
+      expect(snap.mixedPort, 7890);
+      expect(snap.systemProxyEnabled, isTrue);
+
+      final settings = RuntimeSettings.fromJson(<String, dynamic>{
+        'log_level': 'debug',
+        'mixed_port': 17890,
+        'allow_lan': true,
+        'system_proxy': false,
+      });
+      expect(settings.mixedPort, 17890);
+      expect(settings.allowLan, isTrue);
+      expect(settings.systemProxy, isFalse);
+      expect(settings.toJson()['mixed_port'], 17890);
+      expect(settings.toJson()['allow_lan'], isTrue);
+      expect(settings.toJson()['system_proxy'], isFalse);
+    });
+
+    test('loopback TCP IPC authenticates with token and redacts endpoint', () async {
+      final receivedLines = <String>[];
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+
+      server.listen((socket) {
+        utf8.decoder
+            .bind(socket)
+            .transform(const LineSplitter())
+            .listen((line) async {
+          receivedLines.add(line);
+          if (line == 'AUTH tok999 PING') {
+            socket.write('{"ok":true,"pong":"xiaobao-core"}\n');
+          } else if (line == 'AUTH tok999 SYSTEM_PROXY {"enabled":true}') {
+            socket.write('{"ok":true,"enabled":true}\n');
+          } else {
+            socket.write('{"ok":false,"error":"unauthorized"}\n');
+          }
+          await socket.flush();
+          await socket.close();
+        });
+      });
+
+      final client = CoreIpcClient(
+        socketPath: 'tcp://127.0.0.1:${server.port}?token=tok999',
+      );
+      expect(client.redactedSocketPath, 'tcp://127.0.0.1:${server.port}');
+      expect(await client.ping(), isTrue);
+
+      final sp = await client.setSystemProxy(true);
+      expect(sp.ok, isTrue);
+      expect(receivedLines, <String>[
+        'AUTH tok999 PING',
+        'AUTH tok999 SYSTEM_PROXY {"enabled":true}',
+      ]);
     });
   });
 }

@@ -8,7 +8,7 @@
 
 | 维度 | 最终拍板方案 |
 | :--- | :--- |
-| **目标平台与顺序** | **Flutter 双端（Android + Windows）**，首个可日常主力里程碑先攻克 **Android 真机 APK**，再无缝适配 Windows |
+| **目标平台与顺序** | **Flutter 四端全覆盖（Android + Windows + macOS + Linux）**：Android 首发已真机稳定，桌面端同步扩展 Windows / macOS Universal / Linux 统一体验；iOS (`NEPacketTunnelProvider`) 规划于后续签名里程碑 |
 | **产品定位** | 面向日常主力与开源社区打磨，**配置与协议全兼容标准 Clash/Mihomo YAML** |
 | **内核路线** | **Rust + C 从零构建 `xiaobao-core`**（兼容性优先，允许按需掺入成熟 C/社区兼容模块降低维护风险） |
 | **TUN 用户态协议栈** | 嵌入 **C 版 lwIP**（Rust FFI 封装，内存 ~2MB、高吞吐省电）+ **UDP 零拷贝快速路径**（直通 NAT 会话表，保 WebRTC/QUIC 低延迟） |
@@ -127,4 +127,4 @@ xiaobao-clash/
 | **M2 · 全主流协议栈** | 打通社区可升级 `TlsProvider` 接口 + `VLESS (Vision/REALITY/TLS/WS/gRPC)`、`Hysteria2 (Brutal+端口跳跃)`、`SS (AEAD/2022)`、`Trojan`、`VMess` | 兼容标准 Clash/Mihomo YAML 订阅，全协议真机可连、WebRTC/YouTube 4K 跑满 |
 | **M3 · 智能大脑与抗断流** | 实现 `SmartSelector`（被动流监控 + 按需 1–2MB 吞吐探针）+ `ConnectivityManager` 切网恢复状态机 | 模拟晚高峰 TCP 丢包或 UDP 限速时自动切到真高速节点；Wi-Fi↔5G 切换 WebRTC/AI 秒级恢复 |
 | **M4 · 极简 UI、体检与云同步** | 完成 Flutter 极简场景视图（原生支持 `hidden: true`）、内置网络体检、WebDAV/HTTPS/Gist 多端同步 | Android 真机日常主力无痛替代现有 Clash 客户端 |
-| **M5 · Windows 端收官** | 接入 Windows `Wintun` + 系统代理/托盘，与 Android 共享全部 `xb-core` 和 Flutter 代码并完成双端云同步联调 | Android + Windows 双端一致体验，具备开源发布质量 |
+| **M5 · Desktop 跨端扩展** | `xb-core` 内置跨平台 Mixed Proxy Inbound（HTTP + SOCKS5 TCP/UDP）与 token 鉴权 TCP IPC；独立 sidecar `xiaobao-core`（`xb-daemon`）联动 Flutter `DesktopCoreBridge` 与原生系统代理（Windows/macOS/Linux）及 GitHub Actions 全端构建 | Windows x64、macOS Universal、Linux x64 完整发行包均通过 CI 产出并共享核心策略与同步配置 |
